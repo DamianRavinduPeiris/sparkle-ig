@@ -52,12 +52,18 @@ jobs:
 
           echo "::group::Tested Instagram version from README at $tag"
           readme=$(gh api "repos/efibalogh/sparkle-ig/contents/README.md?ref=$tag" --jq .content | base64 -d)
-          line=$(printf '%s' "$readme" | grep -m1 -i 'Tested on versions' || true)
-          echo "README line: ${line:-<not found>}"
-          # README line looks like: Tested on versions **457.0.0** and **410.1.0**
-          ig=$(printf '%s' "$line" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
-          echo "All versions on that line: $(printf '%s' "$line" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | tr '\n' ' ')"
-          echo "Picked (first one): ${ig:-<none>}"
+          # Instagram versions look like 457.0.0 (3+ digit major). Sparkle's own
+          # version (e.g. 1.7.0) can appear on the same lines, so ignore those.
+          igre='(^|[^0-9.])[0-9]{3,}\.[0-9]+\.[0-9]+'
+          lines=$(printf '%s' "$readme" | grep -i 'tested' || true)
+          echo "README lines with 'tested':"; printf '%s\n' "${lines:-<none>}"
+          ig=$(printf '%s' "$lines" | grep -oE "$igre" | grep -oE '[0-9]{3,}\.[0-9]+\.[0-9]+' | head -n1 || true)
+          if [ -z "$ig" ]; then
+            echo "No Instagram-style version on a 'tested' line, searching the whole README"
+            ig=$(printf '%s' "$readme" | grep -oE "$igre" | grep -oE '[0-9]{3,}\.[0-9]+\.[0-9]+' | head -n1 || true)
+          fi
+          echo "All Instagram-style versions in README: $(printf '%s' "$readme" | grep -oE "$igre" | grep -oE '[0-9]{3,}\.[0-9]+\.[0-9]+' | sort -u | tr '\n' ' ')"
+          echo "Picked: ${ig:-<none>}"
           echo "::endgroup::"
 
           if [ -z "$tag" ] || [ -z "$ig" ]; then
