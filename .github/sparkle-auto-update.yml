@@ -1,0 +1,199 @@
+# Sparkle auto-update: checks daily for a new Sparkle release, gets the
+# matching decrypted Instagram IPA from armconverter, builds, and publishes
+# a release in this fork with a fixed asset name for a stable download link.
+#
+# Needs one repo secret: ARMCONVERTER_SESSION = the value of the "session"
+# cookie from armconverter.com while signed in (it expires; replace it when
+# the run fails at "Get decrypted IPA link").
+
+name: Sparkle auto-update
+
+on:
+  schedule:
+    - cron: "0 22 * * *"   # 22:00 UTC = 3:30 AM Colombo, before the morning brief
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if this version is already released"
+        type: boolean
+        default: false
+
+concurrency:
+  group: sparkle-auto-update
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sparkle_tag: ${{ steps.upstream.outputs.tag }}
+      ig_version: ${{ steps.upstream.outputs.ig_version }}
+      release_tag: ${{ steps.decide.outputs.release_tag }}
+    steps:
+      - name: Read latest Sparkle release and the Instagram version it was tested on
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/efibalogh/sparkle-ig/releases/latest --jq .tag_name)
+          readme=$(gh api "repos/efibalogh/sparkle-ig/contents/README.md?ref=$tag" --jq .content | base64 -d)
+          # README line looks like: Tested on versions **457.0.0** and **410.1.0**
+          ig=$(printf '%s' "$readme" | grep -m1 -i 'Tested on versions' | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)
+          if [ -z "$tag" ] || [ -z "$ig" ]; then
+            echo "::error::Could not read Sparkle tag ($tag) or tested Instagram version ($ig)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ig_version=$ig" >> "$GITHUB_OUTPUT"
+          echo "Sparkle $tag, tested on Instagram $ig"
+
+      - name: Skip if this combination is already released
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rel="sparkle-${{ steps.upstream.outputs.tag }}-ig-${{ steps.upstream.outputs.ig_version }}"
+          echo "release_tag=$rel" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "$rel" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Already built $rel, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # Same runner label as Sparkle's own buildapp.yml (its icon needs Xcode 27)
+    runs-on: xcode-27
+    permissions:
+      contents: write
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      IG_VERSION: ${{ needs.check.outputs.ig_version }}
+      SESSION: ${{ secrets.ARMCONVERTER_SESSION }}
+    steps:
+      - name: Checkout Sparkle at the release tag
+        uses: actions/checkout@v4
+        with:
+          repository: efibalogh/sparkle-ig
+          ref: ${{ needs.check.outputs.sparkle_tag }}
+          path: main
+          submodules: recursive
+
+      - name: Cache decrypted Instagram IPA
+        id: ipa_cache
+        uses: actions/cache@v4
+        with:
+          path: main/packages/com.burbn.instagram.ipa
+          key: instagram-decrypted-${{ needs.check.outputs.ig_version }}
+
+      # Only runs on a cache miss, so a decrypt from the daily quota is used
+      # only when the Instagram version changes.
+      - name: Get decrypted IPA link from armconverter
+        if: steps.ipa_cache.outputs.cache-hit != 'true'
+        id: armconverter
+        run: |
+          set -euo pipefail
+          [ -n "$SESSION" ] || { echo "::error::Secret ARMCONVERTER_SESSION is not set"; exit 1; }
+          echo "::add-mask::$SESSION"
+          bundle=com.burbn.instagram
+          appid=$(curl -fsS "https://itunes.apple.com/lookup?bundleId=$bundle&country=us" | jq -r '.results[0].trackId')
+          base=https://armconverter.com/decryptedappstore
+          ref="Referer: $base"
+
+          versions=$(curl -fsS -X POST --cookie "session=$SESSION" -H "$ref" "$base/versions/$appid/0?country=us")
+          echo "$versions" | jq -e .versions >/dev/null || { echo "::error::armconverter did not return versions; the session cookie has probably expired"; exit 1; }
+          # Print one entry so field names can be checked on the first run
+          echo "$versions" | jq -c '.versions[-1]'
+
+          # Find the entry whose fields contain the wanted version string
+          ver=$(echo "$versions" | jq -r --arg v "$IG_VERSION" \
+            '[.versions[] | select([.. | strings] | index($v))] | last | .ver // empty')
+          [ -n "$ver" ] || { echo "::error::Instagram $IG_VERSION not found in armconverter's list (free accounts see a limited history)"; exit 1; }
+
+          info=$(curl -fsS --cookie "session=$SESSION" -H "$ref" "$base/download/$appid/$bundle/$ver/info")
+          echo "info: $(echo "$info" | jq -c 'del(.token?)')"
+
+          prepare=$(curl -fsS -X POST --cookie "session=$SESSION" -H "$ref" "$base/download/$appid/$bundle/$ver/prepare")
+          err=$(echo "$prepare" | jq -r '.error // empty')
+          token=$(echo "$prepare" | jq -r '.token // empty')
+          [ -z "$err" ] || { echo "::error::armconverter: $err"; exit 1; }
+          [ -n "$token" ] || { echo "::error::armconverter gave no download token"; exit 1; }
+          echo "::add-mask::$token"
+
+          mkdir -p main/packages
+          curl -fsSL -H "$ref" "$base/download/$appid/$bundle/$ver?token=$token" -o main/packages/com.burbn.instagram.ipa
+          unzip -tq main/packages/com.burbn.instagram.ipa >/dev/null || { echo "::error::Downloaded file is not a valid IPA"; exit 1; }
+          ls -la main/packages
+
+      # Steps below mirror Sparkle's own buildapp.yml
+      - name: Install dependencies
+        run: brew install ldid dpkg make autoconf automake cmake libtool meson nasm ninja pkgconf wget yasm
+
+      - name: Set PATH
+        run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Setup Theos (same pinned commit as Sparkle)
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          ref: 405e5c6ddb288615c030eeaedc6b265aae748285
+          path: theos
+          submodules: recursive
+
+      - name: Cache iOS SDK
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: theos/sdks/
+          key: iPhoneOS16.2.sdk
+
+      - name: Download iOS SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/xybp888/iOS-SDKs/
+          cd iOS-SDKs
+          git sparse-checkout set --no-cone iPhoneOS16.2.sdk
+          git checkout
+          mv *.sdk "$THEOS/sdks"
+
+      - name: Cache FFmpeg frameworks
+        uses: actions/cache@v4
+        with:
+          path: |
+            main/modules/ffmpegkit
+            main/.cache/ffmpegkit
+          key: ffmpegkit-${{ runner.os }}-${{ hashFiles('main/fetch-ffmpegkit.sh') }}
+
+      - name: Prepare FFmpeg frameworks
+        run: |
+          cd main
+          chmod +x ./fetch-ffmpegkit.sh
+          ./fetch-ffmpegkit.sh
+
+      - name: Build Sparkle IPA (no extensions, for SideStore and LiveContainer)
+        run: |
+          pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          cd main
+          curl -Lo ipapatch https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-arm64
+          chmod +x ipapatch
+          export PATH=.:$PATH
+          ./build.sh ipa --release --no-ext
+          ls -la packages
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ needs.check.outputs.release_tag }}
+        run: |
+          ipa="$(ls -t main/packages/Sparkle_*_IG_v*.ipa | head -n1)"
+          cp "$ipa" Sparkle-latest.ipa
+          gh release delete "$REL" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$REL" "$ipa" Sparkle-latest.ipa \
+            --repo "${{ github.repository }}" \
+            --title "Sparkle ${{ needs.check.outputs.sparkle_tag }} for Instagram $IG_VERSION" \
+            --notes "Built automatically from efibalogh/sparkle-ig ${{ needs.check.outputs.sparkle_tag }} with Instagram $IG_VERSION." \
+            --latest
+          echo "::notice::Download: https://github.com/${{ github.repository }}/releases/latest/download/Sparkle-latest.ipa"
