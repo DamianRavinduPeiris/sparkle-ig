@@ -6,6 +6,12 @@
 # needs a new IPA signs in to armconverter through iOSGods in headless
 # Chromium and uses the fresh "session" cookie. If iOSGods ever shows a
 # captcha, a human check or a 2FA prompt, the run stops there with an error.
+#
+# Logging: every step logs its decisions in collapsible groups, HTTP status,
+# size and timing for each armconverter call, and each sign-in step. On any
+# failure, screenshots, page HTML and redacted API responses are uploaded as
+# the "debug" artifact. Email, password, cookie and download tokens are masked
+# and redacted everywhere.
 
 name: Sparkle auto-update
 
@@ -37,31 +43,59 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          echo "::group::Latest Sparkle release"
+          gh api repos/efibalogh/sparkle-ig/releases/latest \
+            --jq '"tag=\(.tag_name)  name=\(.name)  published=\(.published_at)  assets=\([.assets[].name] | join(", "))"'
           tag=$(gh api repos/efibalogh/sparkle-ig/releases/latest --jq .tag_name)
+          echo "::endgroup::"
+
+          echo "::group::Tested Instagram version from README at $tag"
           readme=$(gh api "repos/efibalogh/sparkle-ig/contents/README.md?ref=$tag" --jq .content | base64 -d)
+          line=$(printf '%s' "$readme" | grep -m1 -i 'Tested on versions' || true)
+          echo "README line: ${line:-<not found>}"
           # README line looks like: Tested on versions **457.0.0** and **410.1.0**
-          ig=$(printf '%s' "$readme" | grep -m1 -i 'Tested on versions' | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)
+          ig=$(printf '%s' "$line" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
+          echo "All versions on that line: $(printf '%s' "$line" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | tr '\n' ' ')"
+          echo "Picked (first one): ${ig:-<none>}"
+          echo "::endgroup::"
+
           if [ -z "$tag" ] || [ -z "$ig" ]; then
             echo "::error::Could not read Sparkle tag ($tag) or tested Instagram version ($ig)"
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "ig_version=$ig" >> "$GITHUB_OUTPUT"
-          echo "Sparkle $tag, tested on Instagram $ig"
+          echo "### Upstream" >> "$GITHUB_STEP_SUMMARY"
+          echo "Sparkle **$tag**, tested on Instagram **$ig**" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Skip if this combination is already released
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           rel="sparkle-${{ steps.upstream.outputs.tag }}-ig-${{ steps.upstream.outputs.ig_version }}"
           echo "release_tag=$rel" >> "$GITHUB_OUTPUT"
-          if [ "${{ inputs.force }}" != "true" ] && gh release view "$rel" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Already built $rel, nothing to do"
+          echo "::group::Existing releases in ${{ github.repository }} (newest 10)"
+          gh release list --repo "${{ github.repository }}" --limit 10 || echo "(none or not readable)"
+          echo "::endgroup::"
+          echo "Wanted release tag: $rel"
+          echo "Force input: ${{ inputs.force || 'false' }}  Trigger: ${{ github.event_name }}"
+          if gh release view "$rel" --repo "${{ github.repository }}" >/dev/null 2>&1; then exists=yes; else exists=no; fi
+          echo "Release already exists: $exists"
+          if [ "${{ inputs.force }}" != "true" ] && [ "$exists" = yes ]; then
+            reason="already built $rel"
             echo "build=false" >> "$GITHUB_OUTPUT"
+          elif [ "$exists" = yes ]; then
+            reason="$rel exists but force=true"
+            echo "build=true" >> "$GITHUB_OUTPUT"
           else
+            reason="no release for $rel yet"
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
+          echo "Decision: $(grep '^build=' "$GITHUB_OUTPUT" | tail -n1) ($reason)"
+          echo "Decision: **$(grep '^build=' "$GITHUB_OUTPUT" | tail -n1)** ($reason)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: check
@@ -73,7 +107,19 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       IG_VERSION: ${{ needs.check.outputs.ig_version }}
+      DEBUG_DIR: ${{ runner.temp }}/debug
     steps:
+      - name: Runner info
+        run: |
+          mkdir -p "$DEBUG_DIR"
+          echo "::group::Runner"
+          echo "Runner: $RUNNER_NAME  OS: $RUNNER_OS  Arch: $RUNNER_ARCH"
+          sw_vers 2>/dev/null || uname -a
+          xcodebuild -version 2>/dev/null || echo "xcodebuild not found"
+          echo "Disk:"; df -h "$GITHUB_WORKSPACE" | tail -n1
+          echo "::endgroup::"
+          echo "Building Sparkle ${{ needs.check.outputs.sparkle_tag }} for Instagram $IG_VERSION -> ${{ needs.check.outputs.release_tag }}"
+
       - name: Checkout Sparkle at the release tag
         uses: actions/checkout@v4
         with:
@@ -88,6 +134,15 @@ jobs:
         with:
           path: main/packages/com.burbn.instagram.ipa
           key: instagram-decrypted-${{ needs.check.outputs.ig_version }}
+
+      - name: Log IPA cache result
+        run: |
+          if [ "${{ steps.ipa_cache.outputs.cache-hit }}" = "true" ]; then
+            echo "Cache hit for Instagram $IG_VERSION: skipping sign-in and armconverter (no quota used)"
+            ls -la main/packages/com.burbn.instagram.ipa
+          else
+            echo "Cache miss for Instagram $IG_VERSION: will sign in and request it from armconverter (uses 1 decrypt if new)"
+          fi
 
       # Fresh armconverter session on every run that needs a new IPA.
       - name: Set up Node for the login step
@@ -104,107 +159,239 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$IOSGODS_EMAIL" ] && [ -n "$IOSGODS_PASSWORD" ] || { echo "::error::Secrets IOSGODS_EMAIL and IOSGODS_PASSWORD must both be set"; exit 1; }
+          echo "::add-mask::$IOSGODS_EMAIL"
+          echo "::add-mask::$IOSGODS_PASSWORD"
           mkdir -p "$RUNNER_TEMP/login" && cd "$RUNNER_TEMP/login"
+          echo "::group::Install Playwright + Chromium"
           npm init -y >/dev/null
-          npm install --silent playwright@1.49.1
+          npm install --no-fund --no-audit playwright@1.49.1
           npx playwright install chromium
+          echo "::endgroup::"
           cat > login.mjs <<'JS'
           import { chromium } from 'playwright';
           import fs from 'node:fs';
 
-          const fail = (msg) => { console.log(`::error::${msg}`); process.exit(1); };
+          const DBG = process.env.DEBUG_DIR;
+          const EMAIL = process.env.IOSGODS_EMAIL;
+          const t0 = Date.now();
+          const log = (m) => console.log(`[login +${((Date.now() - t0) / 1000).toFixed(1)}s] ${m}`);
+          // Never log query strings (OAuth codes, states) or secrets
+          const clean = (u) => { try { const x = new URL(u); return x.origin + x.pathname + (x.search ? '?<redacted>' : ''); } catch { return '<bad url>'; } };
+          const redact = (s) => s
+            .split(EMAIL).join('<email>')
+            .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '<token>')
+            .replace(/([?&](code|state|token|csrfKey)=)[^&"'\s]+/gi, '$1<redacted>');
 
+          let page, step = 'start';
+          async function dump(name) {
+            if (!page) return;
+            try {
+              // Blank the form fields so the screenshot never shows the login
+              await page.evaluate(() => document.querySelectorAll('input').forEach(i => { if (i.type !== 'checkbox' && i.type !== 'hidden') i.value = ''; })).catch(() => {});
+              await page.screenshot({ path: `${DBG}/${name}.png`, fullPage: true });
+              fs.writeFileSync(`${DBG}/${name}.html`, redact(await page.content()));
+              log(`Saved ${name}.png and ${name}.html to the debug artifact`);
+            } catch (e) { log(`Could not save debug files: ${e.message}`); }
+          }
+          async function fail(msg) {
+            console.log(`::error::Sign-in failed at step "${step}": ${msg}`);
+            if (page) log(`Current page: ${clean(page.url())}  title="${await page.title().catch(() => '?')}"`);
+            await dump(`login-failed-${step.replace(/\W+/g, '-')}`);
+            process.exit(1);
+          }
+          async function where() { log(`  at ${clean(page.url())}  title="${await page.title()}"`); }
           // Stop, never try to get past, if any human check shows up.
-          async function stopIfHumanCheck(page, where) {
+          async function stopIfHumanCheck(label) {
             const title = (await page.title()).toLowerCase();
             const frames = page.frames().map(f => f.url()).join(' ');
+            log(`  human check scan on ${label}: title="${title}", frames=${page.frames().length}`);
             if (title.includes('just a moment') || title.includes('attention required') ||
                 /recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com/i.test(frames)) {
-              fail(`${where} showed a captcha or human check. Stopping. Run it once by hand or use a self-hosted runner.`);
+              await fail(`${label} showed a captcha or human check. Stopping, not trying to get past it. Run it once by hand or use a self-hosted runner.`);
             }
           }
 
           const browser = await chromium.launch({ headless: true });
+          log(`Chromium ${browser.version()} launched`);
           const context = await browser.newContext();
-          const page = await context.newPage();
+          page = await context.newPage();
           page.setDefaultTimeout(45000);
+          page.on('response', r => {
+            if (r.request().resourceType() === 'document') log(`  HTTP ${r.status()} ${r.request().method()} ${clean(r.url())}`);
+          });
+          page.on('framenavigated', f => { if (f === page.mainFrame()) log(`  navigated -> ${clean(f.url())}`); });
+          page.on('pageerror', e => log(`  page JS error: ${redact(String(e.message)).slice(0, 200)}`));
+
           try {
+            step = 'open-armconverter';
+            log('Opening https://armconverter.com/store/us');
             await page.goto('https://armconverter.com/store/us', { waitUntil: 'domcontentloaded' });
-            await stopIfHumanCheck(page, 'armconverter');
+            await where();
+            await stopIfHumanCheck('armconverter');
 
-            // "Login required" dialog -> Sign In -> iosgods.com/oauth/authorize/
+            step = 'click-sign-in';
+            log('Waiting for button "Sign In" in the "Login required" dialog');
             await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+            log('Clicked; waiting for iosgods.com/oauth/authorize');
             await page.waitForURL(/iosgods\.com\/oauth\/authorize/);
-            await stopIfHumanCheck(page, 'iOSGods');
+            await where();
+            await stopIfHumanCheck('iOSGods');
 
-            await page.getByRole('textbox', { name: /^Email Address/ }).fill(process.env.IOSGODS_EMAIL);
+            step = 'fill-form';
+            log('Waiting for textbox "Email Address"');
+            await page.getByRole('textbox', { name: /^Email Address/ }).fill(EMAIL);
+            log('Filled email (masked)');
+            log('Waiting for textbox "Password"');
             await page.getByRole('textbox', { name: /^Password/ }).fill(process.env.IOSGODS_PASSWORD);
-            // Keep "Remember me" off (iOSGods ticks it by default)
+            log('Filled password (masked)');
             const remember = page.getByRole('checkbox', { name: 'Remember me' });
-            if (await remember.isChecked()) await remember.uncheck();
+            const was = await remember.isChecked();
+            if (was) await remember.uncheck();
+            log(`Remember me: was ${was ? 'checked' : 'unchecked'}, now ${await remember.isChecked() ? 'checked' : 'unchecked'}`);
+
+            step = 'submit';
+            log('Clicking button "Sign In" on iOSGods');
             await page.getByRole('button', { name: 'Sign In', exact: true }).click();
 
+            step = 'return-to-armconverter';
+            log('Waiting to be sent back to armconverter.com');
             try {
               await page.waitForURL(/^https:\/\/armconverter\.com\//, { timeout: 45000 });
             } catch {
-              await stopIfHumanCheck(page, 'iOSGods sign-in');
-              fail(`Did not get back to armconverter after signing in (still on ${new URL(page.url()).host}${new URL(page.url()).pathname}). Wrong email or password, a 2FA prompt, or a new authorize screen. Check by signing in once by hand.`);
+              await stopIfHumanCheck('iOSGods sign-in');
+              const errText = await page.locator('.ipsMessage_error, [data-role="error"], .ipsFieldRow_error').allInnerTexts().catch(() => []);
+              if (errText.length) log(`  iOSGods error text: ${redact(errText.join(' | ')).slice(0, 300)}`);
+              await fail('Did not get back to armconverter after signing in. Wrong email or password, a 2FA prompt, or a new authorize screen. See the screenshot in the debug artifact.');
             }
+            await where();
 
-            const cookie = (await context.cookies('https://armconverter.com')).find(c => c.name === 'session');
-            if (!cookie) fail('Signed in, but armconverter set no "session" cookie.');
+            step = 'read-cookie';
+            const cookies = await context.cookies('https://armconverter.com');
+            log(`armconverter cookies set: ${cookies.map(c => c.name).join(', ') || '<none>'}`);
+            const cookie = cookies.find(c => c.name === 'session');
+            if (!cookie) await fail('Signed in, but armconverter set no "session" cookie.');
+            const exp = cookie.expires > 0 ? new Date(cookie.expires * 1000).toISOString() : 'browser session';
+            log(`Got a fresh session cookie (length ${cookie.value.length}, expires ${exp})`);
             fs.writeFileSync(process.env.RUNNER_TEMP + '/session', cookie.value);
-            console.log('Got a fresh armconverter session');
+          } catch (e) {
+            await fail(redact(e.message.split('\n')[0]));
           } finally {
             await browser.close();
           }
           JS
+          echo "::group::Sign-in log"
           node login.mjs
+          echo "::endgroup::"
           s=$(cat "$RUNNER_TEMP/session"); rm -f "$RUNNER_TEMP/session"
           echo "::add-mask::$s"
           echo "SESSION=$s" >> "$GITHUB_ENV"
+          echo "Session handed to the next step (masked)"
 
       # Only runs on a cache miss, so a decrypt from the daily quota is used
       # only when the Instagram version changes.
-      - name: Get decrypted IPA link from armconverter
+      - name: Get decrypted IPA from armconverter
         if: steps.ipa_cache.outputs.cache-hit != 'true'
-        id: armconverter
         run: |
           set -euo pipefail
           [ -n "${SESSION:-}" ] || { echo "::error::No armconverter session from the sign-in step"; exit 1; }
           bundle=com.burbn.instagram
-          appid=$(curl -fsS "https://itunes.apple.com/lookup?bundleId=$bundle&country=us" | jq -r '.results[0].trackId')
           base=https://armconverter.com/decryptedappstore
           ref="Referer: $base"
+          redact() { sed -E 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/<token>/g; s/([?&]token=)[^&" ]+/\1<redacted>/g'; }
 
-          versions=$(curl -fsS -X POST --cookie "session=$SESSION" -H "$ref" "$base/versions/$appid/0?country=us")
-          echo "$versions" | jq -e .versions >/dev/null || { echo "::error::armconverter did not return versions; the fresh session was not accepted"; exit 1; }
-          # Print one entry so field names can be checked on the first run
-          echo "$versions" | jq -c '.versions[-1]'
+          # call NAME METHOD URL [extra curl args]: saves body to $DEBUG_DIR/NAME.body,
+          # logs status, size, time, content type; never prints the URL token.
+          call() {
+            local name=$1 method=$2 url=$3; shift 3
+            local out="$DEBUG_DIR/$name.body" meta
+            meta=$(curl -sS -X "$method" --cookie "session=$SESSION" -H "$ref" "$@" \
+              -o "$out" -w '%{http_code} %{size_download} %{time_total} %{content_type}' "$url") || {
+              echo "::error::$name: curl failed (network) for $method $(echo "$url" | redact)"; return 1; }
+            read -r code size secs ctype <<<"$meta"
+            echo "[$name] $method $(echo "$url" | redact) -> HTTP $code, ${size} bytes, ${secs}s, ${ctype:-no content-type}"
+            CODE=$code
+          }
+          show() { # print a redacted, size-capped body
+            head -c "${2:-1500}" "$DEBUG_DIR/$1.body" | redact; echo
+          }
 
+          echo "::group::App id lookup"
+          lookup=$(curl -fsS "https://itunes.apple.com/lookup?bundleId=$bundle&country=us")
+          appid=$(echo "$lookup" | jq -r '.results[0].trackId')
+          echo "App Store: trackId=$appid  current version=$(echo "$lookup" | jq -r '.results[0].version')  wanted=$IG_VERSION"
+          [ "$appid" != "null" ] && [ -n "$appid" ] || { echo "::error::Could not find Instagram's app id"; exit 1; }
+          echo "::endgroup::"
+
+          echo "::group::Versions list"
+          call versions POST "$base/versions/$appid/0?country=us"
+          if [ "$CODE" != 200 ] || ! jq -e .versions "$DEBUG_DIR/versions.body" >/dev/null 2>&1; then
+            echo "Body:"; show versions
+            echo "::error::armconverter did not return a versions list (HTTP $CODE); the session may not have been accepted"; exit 1
+          fi
+          echo "Top-level keys: $(jq -c 'keys' "$DEBUG_DIR/versions.body")"
+          echo "Count: $(jq '.versions | length' "$DEBUG_DIR/versions.body")"
+          echo "First entry: $(jq -c '.versions[0]' "$DEBUG_DIR/versions.body" | redact)"
+          echo "Last entry:  $(jq -c '.versions[-1]' "$DEBUG_DIR/versions.body" | redact)"
+          echo "Entries with exists=true: $(jq '[.versions[] | select(.exists == true)] | length' "$DEBUG_DIR/versions.body")"
+          echo "::endgroup::"
+
+          echo "::group::Match Instagram $IG_VERSION"
           # Find the entry whose fields contain the wanted version string
-          ver=$(echo "$versions" | jq -r --arg v "$IG_VERSION" \
-            '[.versions[] | select([.. | strings] | index($v))] | last | .ver // empty')
-          [ -n "$ver" ] || { echo "::error::Instagram $IG_VERSION not found in armconverter's list (free accounts see a limited history)"; exit 1; }
+          matches=$(jq -c --arg v "$IG_VERSION" '[.versions[] | select([.. | strings] | index($v))]' "$DEBUG_DIR/versions.body")
+          echo "Matching entries: $(echo "$matches" | jq length)"
+          echo "$matches" | jq -c '.[]' | redact
+          ver=$(echo "$matches" | jq -r 'last | .ver // empty')
+          echo "Picked ver id: ${ver:-<none>}"
+          echo "::endgroup::"
+          [ -n "$ver" ] || { echo "::error::Instagram $IG_VERSION not found in armconverter's list (free accounts see a limited history). See versions.body in the debug artifact."; exit 1; }
 
-          info=$(curl -fsS --cookie "session=$SESSION" -H "$ref" "$base/download/$appid/$bundle/$ver/info")
-          echo "info: $(echo "$info" | jq -c 'del(.token?)')"
+          echo "::group::Availability"
+          call info GET "$base/download/$appid/$bundle/$ver/info"
+          echo "Body: $(show info 800)"
+          echo "::endgroup::"
 
-          prepare=$(curl -fsS -X POST --cookie "session=$SESSION" -H "$ref" "$base/download/$appid/$bundle/$ver/prepare")
-          err=$(echo "$prepare" | jq -r '.error // empty')
-          token=$(echo "$prepare" | jq -r '.token // empty')
-          [ -z "$err" ] || { echo "::error::armconverter: $err"; exit 1; }
-          [ -n "$token" ] || { echo "::error::armconverter gave no download token"; exit 1; }
-          echo "::add-mask::$token"
+          echo "::group::Prepare download (may use 1 decrypt)"
+          call prepare POST "$base/download/$appid/$bundle/$ver/prepare"
+          err=$(jq -r '.error // empty' "$DEBUG_DIR/prepare.body" 2>/dev/null || true)
+          token=$(jq -r '.token // empty' "$DEBUG_DIR/prepare.body" 2>/dev/null || true)
+          [ -z "$token" ] || echo "::add-mask::$token"
+          echo "Body (token redacted): $(show prepare 800)"
+          echo "Keys: $(jq -c 'keys' "$DEBUG_DIR/prepare.body" 2>/dev/null || echo '<not JSON>')"
+          # Keep only a redacted copy in the debug artifact
+          redact < "$DEBUG_DIR/prepare.body" > "$DEBUG_DIR/prepare.redacted" && rm -f "$DEBUG_DIR/prepare.body"
+          echo "::endgroup::"
+          [ -z "$err" ] || { echo "::error::armconverter prepare said: $err"; exit 1; }
+          [ -n "$token" ] || { echo "::error::armconverter gave no download token (HTTP $CODE)"; exit 1; }
 
+          echo "::group::Download IPA"
           mkdir -p main/packages
-          curl -fsSL -H "$ref" "$base/download/$appid/$bundle/$ver?token=$token" -o main/packages/com.burbn.instagram.ipa
-          unzip -tq main/packages/com.burbn.instagram.ipa >/dev/null || { echo "::error::Downloaded file is not a valid IPA"; exit 1; }
+          ipa=main/packages/com.burbn.instagram.ipa
+          meta=$(curl -sSL -H "$ref" -o "$ipa" -w '%{http_code} %{size_download} %{time_total} %{speed_download} %{content_type} %{num_redirects}' \
+            "$base/download/$appid/$bundle/$ver?token=$token")
+          read -r code size secs speed ctype redirs <<<"$meta"
+          echo "[download] GET $base/download/$appid/$bundle/$ver?token=<redacted> -> HTTP $code, $size bytes, ${secs}s, $((${speed%.*}/1024)) KB/s, ${ctype:-?}, redirects=$redirs"
+          echo "File type: $(file -b "$ipa")"
+          if [ "$code" != 200 ] || ! unzip -tq "$ipa" >/dev/null 2>&1; then
+            echo "Start of response (redacted):"; head -c 600 "$ipa" | redact; echo
+            head -c 4000 "$ipa" | redact > "$DEBUG_DIR/download-head.txt"
+            echo "::error::Download did not return a valid IPA (HTTP $code, $size bytes)"; exit 1
+          fi
+          plist=$(unzip -Z1 "$ipa" | grep -m1 -E '^Payload/[^/]+\.app/Info\.plist$' || true)
+          if [ -n "$plist" ]; then
+            unzip -p "$ipa" "$plist" > "$RUNNER_TEMP/Info.plist"
+            echo "IPA says: bundle=$(plutil -extract CFBundleIdentifier raw "$RUNNER_TEMP/Info.plist" 2>/dev/null || echo ?) version=$(plutil -extract CFBundleShortVersionString raw "$RUNNER_TEMP/Info.plist" 2>/dev/null || echo ?)"
+          fi
           ls -la main/packages
+          echo "::endgroup::"
+          echo "Got Instagram IPA ($size bytes) from armconverter" >> "$GITHUB_STEP_SUMMARY"
 
-      # Steps below mirror Sparkle's own buildapp.yml
+      # Steps below mirror Sparkle's own buildapp.yml, with extra logging
       - name: Install dependencies
-        run: brew install ldid dpkg make autoconf automake cmake libtool meson nasm ninja pkgconf wget yasm
+        run: |
+          echo "::group::brew install"
+          brew install ldid dpkg make autoconf automake cmake libtool meson nasm ninja pkgconf wget yasm
+          echo "::endgroup::"
+          echo "ldid: $(command -v ldid)  dpkg: $(command -v dpkg)  make: $(brew --prefix make)"
 
       - name: Set PATH
         run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
@@ -227,13 +414,17 @@ jobs:
       - name: Download iOS SDK
         if: steps.sdk.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
+          echo "SDK cache miss: downloading iPhoneOS16.2.sdk"
           git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/xybp888/iOS-SDKs/
           cd iOS-SDKs
           git sparse-checkout set --no-cone iPhoneOS16.2.sdk
           git checkout
           mv *.sdk "$THEOS/sdks"
+          ls "$THEOS/sdks"
 
       - name: Cache FFmpeg frameworks
+        id: ffmpeg
         uses: actions/cache@v4
         with:
           path: |
@@ -243,31 +434,65 @@ jobs:
 
       - name: Prepare FFmpeg frameworks
         run: |
+          set -euo pipefail
+          echo "FFmpeg cache hit: ${{ steps.ffmpeg.outputs.cache-hit || 'false' }}"
           cd main
           chmod +x ./fetch-ffmpegkit.sh
+          echo "::group::fetch-ffmpegkit.sh"
           ./fetch-ffmpegkit.sh
+          echo "::endgroup::"
+          ls modules/ffmpegkit 2>/dev/null | head -n 20 || true
 
       - name: Build Sparkle IPA (no extensions, for SideStore and LiveContainer)
         run: |
+          set -euo pipefail
+          echo "::group::Install pyzule-rw and ipapatch"
           pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
           cd main
-          curl -Lo ipapatch https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-arm64
+          curl -fLo ipapatch https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-arm64
           chmod +x ipapatch
+          echo "::endgroup::"
           export PATH=.:$PATH
-          ./build.sh ipa --release --no-ext
+          echo "Theos: $THEOS  SDKs: $(ls "$THEOS/sdks" | tr '\n' ' ')"
+          echo "Input IPA: $(ls -la packages/com.burbn.instagram.ipa)"
+          echo "::group::./build.sh ipa --release --no-ext"
+          ./build.sh ipa --release --no-ext 2>&1 | tee "$DEBUG_DIR/build.log"
+          echo "::endgroup::"
           ls -la packages
+          out=$(ls -t packages/Sparkle_*_IG_v*.ipa 2>/dev/null | head -n1 || true)
+          [ -n "$out" ] || { echo "::error::build.sh finished but no Sparkle_*_IG_v*.ipa was produced. See build.log in the debug artifact."; exit 1; }
+          echo "Built: $out ($(du -h "$out" | cut -f1))"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           REL: ${{ needs.check.outputs.release_tag }}
         run: |
+          set -euo pipefail
           ipa="$(ls -t main/packages/Sparkle_*_IG_v*.ipa | head -n1)"
+          echo "Publishing $ipa as release $REL"
           cp "$ipa" Sparkle-latest.ipa
-          gh release delete "$REL" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          if gh release view "$REL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Replacing existing release $REL"
+            gh release delete "$REL" --repo "${{ github.repository }}" --yes --cleanup-tag
+          fi
           gh release create "$REL" "$ipa" Sparkle-latest.ipa \
             --repo "${{ github.repository }}" \
             --title "Sparkle ${{ needs.check.outputs.sparkle_tag }} for Instagram $IG_VERSION" \
             --notes "Built automatically from efibalogh/sparkle-ig ${{ needs.check.outputs.sparkle_tag }} with Instagram $IG_VERSION." \
             --latest
-          echo "::notice::Download: https://github.com/${{ github.repository }}/releases/latest/download/Sparkle-latest.ipa"
+          gh release view "$REL" --repo "${{ github.repository }}" --json tagName,isLatest,assets \
+            --jq '"tag=\(.tagName) latest=\(.isLatest) assets=\([.assets[] | "\(.name) (\(.size) bytes)"] | join(", "))"'
+          link="https://github.com/${{ github.repository }}/releases/latest/download/Sparkle-latest.ipa"
+          echo "::notice::Download: $link"
+          echo "### Published" >> "$GITHUB_STEP_SUMMARY"
+          echo "[$REL]($link)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug files on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-${{ github.run_id }}
+          path: ${{ runner.temp }}/debug
+          retention-days: 7
+          if-no-files-found: warn
