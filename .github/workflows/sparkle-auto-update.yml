@@ -488,8 +488,8 @@ jobs:
             --title "Sparkle ${{ needs.check.outputs.sparkle_tag }} for Instagram $IG_VERSION" \
             --notes "Built automatically from efibalogh/sparkle-ig ${{ needs.check.outputs.sparkle_tag }} with Instagram $IG_VERSION." \
             --latest
-          gh release view "$REL" --repo "${{ github.repository }}" --json tagName,isLatest,assets \
-            --jq '"tag=\(.tagName) latest=\(.isLatest) assets=\([.assets[] | "\(.name) (\(.size) bytes)"] | join(", "))"'
+          gh release view "$REL" --repo "${{ github.repository }}" --json tagName,assets \
+            --jq '"tag=\(.tagName) assets=\([.assets[] | "\(.name) (\(.size) bytes)"] | join(", "))"'
           link="https://github.com/${{ github.repository }}/releases/latest/download/Sparkle-latest.ipa"
           echo "::notice::Download: $link"
           echo "### Published" >> "$GITHUB_STEP_SUMMARY"
