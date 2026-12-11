@@ -107,10 +107,11 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       IG_VERSION: ${{ needs.check.outputs.ig_version }}
-      DEBUG_DIR: ${{ runner.temp }}/debug
     steps:
       - name: Runner info
         run: |
+          DEBUG_DIR="$RUNNER_TEMP/debug"
+          echo "DEBUG_DIR=$DEBUG_DIR" >> "$GITHUB_ENV"
           mkdir -p "$DEBUG_DIR"
           echo "::group::Runner"
           echo "Runner: $RUNNER_NAME  OS: $RUNNER_OS  Arch: $RUNNER_ARCH"
