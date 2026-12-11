@@ -2,9 +2,10 @@
 # matching decrypted Instagram IPA from armconverter, builds, and publishes
 # a release in this fork with a fixed asset name for a stable download link.
 #
-# Needs one repo secret: ARMCONVERTER_SESSION = the value of the "session"
-# cookie from armconverter.com while signed in (it expires; replace it when
-# the run fails at "Get decrypted IPA link").
+# Needs two repo secrets: IOSGODS_EMAIL and IOSGODS_PASSWORD. Each run that
+# needs a new IPA signs in to armconverter through iOSGods in headless
+# Chromium and uses the fresh "session" cookie. If iOSGods ever shows a
+# captcha, a human check or a 2FA prompt, the run stops there with an error.
 
 name: Sparkle auto-update
 
@@ -72,7 +73,6 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       IG_VERSION: ${{ needs.check.outputs.ig_version }}
-      SESSION: ${{ secrets.ARMCONVERTER_SESSION }}
     steps:
       - name: Checkout Sparkle at the release tag
         uses: actions/checkout@v4
@@ -89,6 +89,81 @@ jobs:
           path: main/packages/com.burbn.instagram.ipa
           key: instagram-decrypted-${{ needs.check.outputs.ig_version }}
 
+      # Fresh armconverter session on every run that needs a new IPA.
+      - name: Set up Node for the login step
+        if: steps.ipa_cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Sign in to armconverter through iOSGods (headless)
+        if: steps.ipa_cache.outputs.cache-hit != 'true'
+        env:
+          IOSGODS_EMAIL: ${{ secrets.IOSGODS_EMAIL }}
+          IOSGODS_PASSWORD: ${{ secrets.IOSGODS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$IOSGODS_EMAIL" ] && [ -n "$IOSGODS_PASSWORD" ] || { echo "::error::Secrets IOSGODS_EMAIL and IOSGODS_PASSWORD must both be set"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/login" && cd "$RUNNER_TEMP/login"
+          npm init -y >/dev/null
+          npm install --silent playwright@1.49.1
+          npx playwright install chromium
+          cat > login.mjs <<'JS'
+          import { chromium } from 'playwright';
+          import fs from 'node:fs';
+
+          const fail = (msg) => { console.log(`::error::${msg}`); process.exit(1); };
+
+          // Stop, never try to get past, if any human check shows up.
+          async function stopIfHumanCheck(page, where) {
+            const title = (await page.title()).toLowerCase();
+            const frames = page.frames().map(f => f.url()).join(' ');
+            if (title.includes('just a moment') || title.includes('attention required') ||
+                /recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com/i.test(frames)) {
+              fail(`${where} showed a captcha or human check. Stopping. Run it once by hand or use a self-hosted runner.`);
+            }
+          }
+
+          const browser = await chromium.launch({ headless: true });
+          const context = await browser.newContext();
+          const page = await context.newPage();
+          page.setDefaultTimeout(45000);
+          try {
+            await page.goto('https://armconverter.com/store/us', { waitUntil: 'domcontentloaded' });
+            await stopIfHumanCheck(page, 'armconverter');
+
+            // "Login required" dialog -> Sign In -> iosgods.com/oauth/authorize/
+            await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+            await page.waitForURL(/iosgods\.com\/oauth\/authorize/);
+            await stopIfHumanCheck(page, 'iOSGods');
+
+            await page.getByRole('textbox', { name: /^Email Address/ }).fill(process.env.IOSGODS_EMAIL);
+            await page.getByRole('textbox', { name: /^Password/ }).fill(process.env.IOSGODS_PASSWORD);
+            // Keep "Remember me" off (iOSGods ticks it by default)
+            const remember = page.getByRole('checkbox', { name: 'Remember me' });
+            if (await remember.isChecked()) await remember.uncheck();
+            await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+
+            try {
+              await page.waitForURL(/^https:\/\/armconverter\.com\//, { timeout: 45000 });
+            } catch {
+              await stopIfHumanCheck(page, 'iOSGods sign-in');
+              fail(`Did not get back to armconverter after signing in (still on ${new URL(page.url()).host}${new URL(page.url()).pathname}). Wrong email or password, a 2FA prompt, or a new authorize screen. Check by signing in once by hand.`);
+            }
+
+            const cookie = (await context.cookies('https://armconverter.com')).find(c => c.name === 'session');
+            if (!cookie) fail('Signed in, but armconverter set no "session" cookie.');
+            fs.writeFileSync(process.env.RUNNER_TEMP + '/session', cookie.value);
+            console.log('Got a fresh armconverter session');
+          } finally {
+            await browser.close();
+          }
+          JS
+          node login.mjs
+          s=$(cat "$RUNNER_TEMP/session"); rm -f "$RUNNER_TEMP/session"
+          echo "::add-mask::$s"
+          echo "SESSION=$s" >> "$GITHUB_ENV"
+
       # Only runs on a cache miss, so a decrypt from the daily quota is used
       # only when the Instagram version changes.
       - name: Get decrypted IPA link from armconverter
@@ -96,15 +171,14 @@ jobs:
         id: armconverter
         run: |
           set -euo pipefail
-          [ -n "$SESSION" ] || { echo "::error::Secret ARMCONVERTER_SESSION is not set"; exit 1; }
-          echo "::add-mask::$SESSION"
+          [ -n "${SESSION:-}" ] || { echo "::error::No armconverter session from the sign-in step"; exit 1; }
           bundle=com.burbn.instagram
           appid=$(curl -fsS "https://itunes.apple.com/lookup?bundleId=$bundle&country=us" | jq -r '.results[0].trackId')
           base=https://armconverter.com/decryptedappstore
           ref="Referer: $base"
 
           versions=$(curl -fsS -X POST --cookie "session=$SESSION" -H "$ref" "$base/versions/$appid/0?country=us")
-          echo "$versions" | jq -e .versions >/dev/null || { echo "::error::armconverter did not return versions; the session cookie has probably expired"; exit 1; }
+          echo "$versions" | jq -e .versions >/dev/null || { echo "::error::armconverter did not return versions; the fresh session was not accepted"; exit 1; }
           # Print one entry so field names can be checked on the first run
           echo "$versions" | jq -c '.versions[-1]'
 
